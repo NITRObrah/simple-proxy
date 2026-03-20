@@ -1,23 +1,21 @@
 package proxy
 
 import (
+	"context"
 	"encoding/base64"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/golang/glog"
 	netProxy "golang.org/x/net/proxy"
 )
 
-func NewProxyHandler(timeoutSeconds int) *ProxyHandler {
-	return &ProxyHandler{
-		Timeout: time.Duration(timeoutSeconds) * time.Second,
-	}
-}
-
+// ProxyHandler handles HTTP proxy requests with optional authentication and SOCKS5 forwarding.
 type ProxyHandler struct {
 	Timeout       time.Duration
 	Username      *string
@@ -25,12 +23,53 @@ type ProxyHandler struct {
 	LogAuth       bool
 	LogHeaders    bool
 	Socks5Forward *Socks5Forward
+	AllowList     []string
+	DenyList      []string
+	MaxConnections int
+	mu            sync.RWMutex
+	activeConns   int
 }
 
+// Socks5Forward defines configuration for upstream SOCKS5 proxy.
 type Socks5Forward struct {
 	Address  string
 	Username *string
 	Password *string
+}
+
+// ConnectionStats returns current connection statistics.
+func (p *ProxyHandler) ConnectionStats() (active int, max int) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.activeConns, p.MaxConnections
+}
+
+// NewProxyHandler creates a new proxy handler with the specified timeout.
+func NewProxyHandler(timeoutSeconds int) *ProxyHandler {
+	return &ProxyHandler{
+		Timeout: time.Duration(timeoutSeconds) * time.Second,
+	}
+}
+
+// SetAllowList sets the list of allowed hosts (empty means all allowed).
+func (p *ProxyHandler) SetAllowList(hosts []string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.AllowList = hosts
+}
+
+// SetDenyList sets the list of denied hosts.
+func (p *ProxyHandler) SetDenyList(hosts []string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.DenyList = hosts
+}
+
+// SetMaxConnections sets the maximum number of concurrent connections.
+func (p *ProxyHandler) SetMaxConnections(max int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.MaxConnections = max
 }
 
 func (p *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -42,6 +81,8 @@ func (p *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+
+	// Check authentication first
 	if p.Username != nil && p.Password != nil {
 		username, password, ok := proxyBasicAuth(r)
 		if !ok || username != *p.Username || password != *p.Password {
@@ -55,19 +96,117 @@ func (p *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+
+	// Check connection limit
+	p.mu.Lock()
+	if p.MaxConnections > 0 && p.activeConns >= p.MaxConnections {
+		p.mu.Unlock()
+		glog.Errorf("Max connections (%d) reached, rejecting request from %s\n", p.MaxConnections, r.RemoteAddr)
+		http.Error(w, "Proxy capacity exceeded", http.StatusServiceUnavailable)
+		return
+	}
+	p.activeConns++
+	p.mu.Unlock()
+
+	defer func() {
+		p.mu.Lock()
+		p.activeConns--
+		p.mu.Unlock()
+	}()
+
+	// Check deny list
+	host := getHostFromRequest(r)
+	if p.isDenied(host) {
+		glog.Errorf("Host %s is in deny list, rejecting request from %s\n", host, r.RemoteAddr)
+		http.Error(w, "Access denied", http.StatusForbidden)
+		return
+	}
+
+	// Check allow list (if configured)
+	if len(p.AllowList) > 0 && !p.isAllowed(host) {
+		glog.Errorf("Host %s is not in allow list, rejecting request from %s\n", host, r.RemoteAddr)
+		http.Error(w, "Access denied", http.StatusForbidden)
+		return
+	}
+
 	if r.Method == http.MethodConnect {
 		handleTunneling(w, r, p.Timeout, p.Socks5Forward)
 	} else {
-		handleHTTP(w, r)
+		handleHTTP(w, r, p.Timeout)
 	}
 }
 
+// getHostFromRequest extracts the host from the request.
+func getHostFromRequest(r *http.Request) string {
+	host := r.Host
+	if host == "" {
+		host = r.URL.Host
+	}
+	// Remove port if present
+	if idx := strings.Index(host, ":"); idx != -1 {
+		host = host[:idx]
+	}
+	return strings.ToLower(host)
+}
+
+// isDenied checks if a host is in the deny list.
+func (p *ProxyHandler) isDenied(host string) bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	for _, pattern := range p.DenyList {
+		if matchPattern(pattern, host) {
+			return true
+		}
+	}
+	return false
+}
+
+// isAllowed checks if a host is in the allow list.
+func (p *ProxyHandler) isAllowed(host string) bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	for _, pattern := range p.AllowList {
+		if matchPattern(pattern, host) {
+			return true
+		}
+	}
+	return false
+}
+
+// matchPattern checks if a host matches a pattern (supports wildcards).
+func matchPattern(pattern, host string) bool {
+	pattern = strings.ToLower(pattern)
+	if pattern == "*" {
+		return true
+	}
+	if strings.Contains(pattern, "*") {
+		// Convert wildcard pattern to regex-like matching
+		parts := strings.Split(pattern, "*")
+		if len(parts) == 2 {
+			if parts[0] == "" && strings.HasSuffix(host, parts[1]) {
+				return true
+			}
+			if parts[1] == "" && strings.HasPrefix(host, parts[0]) {
+				return true
+			}
+			if strings.HasPrefix(host, parts[0]) && strings.HasSuffix(host, parts[1]) {
+				return true
+			}
+		}
+	}
+	return pattern == host
+}
+
 func handleTunneling(w http.ResponseWriter, r *http.Request, timeout time.Duration, socks5Forward *Socks5Forward) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
 	var destConn net.Conn
 	var err error
 
 	if socks5Forward == nil {
-		destConn, err = net.DialTimeout("tcp", r.Host, timeout)
+		var dialer net.Dialer
+		destConn, err = dialer.DialContext(ctx, "tcp", r.Host)
 	} else {
 		var socks5Auth *netProxy.Auth
 		if socks5Forward.Username != nil && socks5Forward.Password != nil {
@@ -89,14 +228,19 @@ func handleTunneling(w http.ResponseWriter, r *http.Request, timeout time.Durati
 			return
 		}
 
-		destConn, err = socks5Dialer.Dial("tcp", r.Host)
+		destConn, err = socks5Dialer.(netProxy.ContextDialer).DialContext(ctx, "tcp", r.Host)
 	}
 
 	if err != nil {
-		glog.Errorf("Failed to dial host, %s\n", err.Error())
+		glog.Errorf("Failed to dial host %s, %s\n", r.Host, err.Error())
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
 	}
+	defer func() {
+		if destConn != nil {
+			destConn.Close()
+		}
+	}()
 
 	w.WriteHeader(http.StatusOK)
 
@@ -111,7 +255,13 @@ func handleTunneling(w http.ResponseWriter, r *http.Request, timeout time.Durati
 	if err != nil {
 		glog.Errorf("Failed to hijack connection, %s\n", err.Error())
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
 	}
+	defer func() {
+		if clientConn != nil {
+			clientConn.Close()
+		}
+	}()
 
 	go transfer(destConn, clientConn)
 	go transfer(clientConn, destConn)
@@ -123,14 +273,41 @@ func transfer(destination io.WriteCloser, source io.ReadCloser) {
 	io.Copy(destination, source)
 }
 
-func handleHTTP(w http.ResponseWriter, req *http.Request) {
-	resp, err := http.DefaultTransport.RoundTrip(req)
+func handleHTTP(w http.ResponseWriter, req *http.Request, timeout time.Duration) {
+	ctx, cancel := context.WithTimeout(req.Context(), timeout)
+	defer cancel()
+
+	transport := &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   timeout,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		MaxIdleConns:        100,
+		IdleConnTimeout:     90 * time.Second,
+		TLSHandshakeTimeout: 10 * time.Second,
+	}
+
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   timeout,
+	}
+
+	req = req.WithContext(ctx)
+	req.RequestURI = "" // Clear RequestURI for proper proxying
+
+	resp, err := client.Do(req)
 	if err != nil {
-		glog.Errorf("Failed to proxy request, %s\n", err.Error())
-		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		if errors.Is(err, context.DeadlineExceeded) {
+			glog.Errorf("Request to %s timed out\n", req.URL.Host)
+			http.Error(w, "Gateway timeout", http.StatusGatewayTimeout)
+		} else {
+			glog.Errorf("Failed to proxy request to %s, %s\n", req.URL.Host, err.Error())
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		}
 		return
 	}
 	defer resp.Body.Close()
+
 	copyHeader(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
 	io.Copy(w, resp.Body)

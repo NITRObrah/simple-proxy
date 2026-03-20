@@ -1,6 +1,6 @@
 module github.com/jthomperoo/simple-proxy
 
-go 1.24.0
+go 1.19
 
 require (
 	github.com/golang/glog v1.2.5
